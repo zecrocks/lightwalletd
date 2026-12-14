@@ -52,7 +52,7 @@ var (
 // in lockstep with the lightwallet-protocol subtree under
 // lightwallet-protocol/ - and only once the server actually serves everything
 // the named version specifies.
-const LightwalletProtocolVersion = "v0.6.0"
+const LightwalletProtocolVersion = "v0.7.0-pq.1"
 
 type Options struct {
 	GRPCBindAddr             string `json:"grpc_bind_address,omitempty"`
@@ -356,6 +356,10 @@ func getBlockChainInfo(ctx context.Context) (*ZcashdRpcReplyGetblockchaininfo, e
 	return &getblockchaininfoReply, nil
 }
 
+// regtestGenesisHash is the hash of the Regtest genesis block, as getblockhash
+// returns it. zcashd, Zebra and Zakura share this block.
+const regtestGenesisHash = "029f11d80ef9765602235e1bc9727e3eb6ba20839319f761fee920d63401e327"
+
 func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 	// Serve from cache when the entry is still fresh.
 	lightdInfoCacheMutex.RLock()
@@ -364,6 +368,8 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 		// rather than a struct copy, because LightdInfo embeds a mutex.
 		info := proto.Clone(lightdInfoCache).(*walletrpc.LightdInfo)
 		lightdInfoCacheMutex.RUnlock()
+		_, info.PqTransparentSupport = PQSupport()
+		info.PqCompactSupport = PQCompactSupport()
 		return info, nil
 	}
 	lightdInfoCacheMutex.RUnlock()
@@ -402,15 +408,39 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 		}
 	}
 
+	// Wallets check chainName against their own network. zcashd reports
+	// Regtest as "regtest"; Zebra and Zakura report it as "test", like
+	// Testnet. The genesis block tells the two networks apart, so a "test"
+	// node with the Regtest genesis block is reported as "regtest". Startup
+	// takes the name from here too, so the cache directory, GetTreeState and
+	// the PQ address probe use the same name. In darkside mode the test
+	// driver sets the name.
+	chainName := getblockchaininfoReply.Chain
+	if chainName == "test" && !DarksideEnabled {
+		result, rpcErr = RawRequest(context.Background(), "getblockhash", []json.RawMessage{json.RawMessage("0")})
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		var genesisHash string
+		err = json.Unmarshal(result, &genesisHash)
+		if err != nil {
+			return nil, err
+		}
+		if genesisHash == regtestGenesisHash {
+			chainName = "regtest"
+		}
+	}
+
 	vendor := "ECC LightWalletD"
 	if DarksideEnabled {
 		vendor = "ECC DarksideWalletD"
 	}
+	_, pqSupported := PQSupport()
 	info := &walletrpc.LightdInfo{
 		Version:                 Version,
 		Vendor:                  vendor,
 		TaddrSupport:            true,
-		ChainName:               getblockchaininfoReply.Chain,
+		ChainName:               chainName,
 		SaplingActivationHeight: uint64(saplingHeight),
 		ConsensusBranchId:       getblockchaininfoReply.Consensus.Chaintip,
 		BlockHeight:             uint64(getblockchaininfoReply.Blocks),
@@ -426,6 +456,8 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 		UpgradeHeight:           uint64(upgrade.ActivationHeight),
 
 		LightwalletProtocolVersion: LightwalletProtocolVersion,
+		PqTransparentSupport:       pqSupported,
+		PqCompactSupport:           PQCompactSupport(),
 	}
 
 	// Update cache
@@ -661,6 +693,24 @@ func blockIngestorParallel(c *BlockCache) {
 				continue
 			}
 			tipHeight = int(ci.Blocks)
+			if latest := c.GetLatestHeight(); latest >= c.GetFirstHeight() {
+				shorterChain := tipHeight < latest && latest > c.GetFirstHeight()
+				sameHeightReorg := false
+				if tipHeight == latest && ci.BestBlockHash != "" {
+					if bestHash, decErr := hash32.Decode(ci.BestBlockHash); decErr == nil {
+						sameHeightReorg = bestHash != hash32.Reverse(c.GetLatestHash())
+					}
+				}
+				if shorterChain || sameHeightReorg {
+					Log.Info("REORG: dropping block ", latest, " ", displayHash(c.GetLatestHash()))
+					c.Reorg(latest)
+					if ingestorTreeCache != nil {
+						ingestorTreeCache.Reorg(latest)
+					}
+					tipHeight = -1
+					continue
+				}
+			}
 		}
 
 		if next > tipHeight {
@@ -721,6 +771,9 @@ func blockIngestorParallel(c *BlockCache) {
 				}
 				Log.Info("REORG: dropping block ", height-1, " ", displayHash(c.GetLatestHash()))
 				c.Reorg(height - 1)
+				if ingestorTreeCache != nil {
+					ingestorTreeCache.Reorg(height - 1)
+				}
 				break
 			}
 			if err := c.Add(height, block); err != nil {
@@ -831,6 +884,16 @@ func blockIngestorSerial(c *BlockCache, rep int) {
 	}
 }
 
+// stripCompactBlockPQ removes PQ transparent inputs and outputs from every
+// transaction in block in place, matching service.proto when pqCompactSupport
+// is false.
+func stripCompactBlockPQ(block *walletrpc.CompactBlock) {
+	for _, tx := range block.Vtx {
+		tx.PqVin = nil
+		tx.PqVout = nil
+	}
+}
+
 // GetBlock returns the compact block at the requested height, first by querying
 // the cache, then, if not found, will request the block from zcashd. It returns
 // nil if no block exists at this height.
@@ -839,22 +902,24 @@ func GetBlock(ctx context.Context, cache *BlockCache, height int) (*walletrpc.Co
 	// First, check the cache to see if we have the block
 	var block *walletrpc.CompactBlock
 	if cache != nil {
-		block := cache.Get(height)
-		if block != nil {
-			return block, nil
-		}
-	}
-
-	// Not in the cache
-	block, err := getBlockFromRPC(ctx, height)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument,
-			"GetBlock: getblock failed, error: %s", err.Error())
+		block = cache.Get(height)
 	}
 	if block == nil {
-		// Block height is too large
-		return nil, status.Errorf(codes.OutOfRange,
-			"GetBlock: block %d is newer than the latest block", height)
+		// Not in the cache
+		var err error
+		block, err = getBlockFromRPC(ctx, height)
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"GetBlock: getblock failed, error: %s", err.Error())
+		}
+		if block == nil {
+			// Block height is too large
+			return nil, status.Errorf(codes.OutOfRange,
+				"GetBlock: block %d is newer than the latest block", height)
+		}
+	}
+	if !PQCompactSupport() {
+		stripCompactBlockPQ(block)
 	}
 	return block, nil
 }
@@ -880,6 +945,20 @@ func CanonicalPoolTypes(poolTypes []walletrpc.PoolType) []walletrpc.PoolType {
 	return r
 }
 
+// ValidatePoolTypes rejects PoolType_POOL_TYPE_INVALID and any numeric value
+// outside the defined PoolType enum with gRPC InvalidArgument.
+func ValidatePoolTypes(poolTypes []walletrpc.PoolType) error {
+	for _, p := range poolTypes {
+		if p == walletrpc.PoolType_POOL_TYPE_INVALID {
+			return status.Error(codes.InvalidArgument, "invalid pool type requested")
+		}
+		if _, known := walletrpc.PoolType_name[int32(p)]; !known {
+			return status.Errorf(codes.InvalidArgument, "unknown pool type %d requested", int32(p))
+		}
+	}
+	return nil
+}
+
 // FilterTxPool returns a new transaction that is a subset of the argument tx
 // (which is not modified), with only those parts that are requested by the
 // pool type argument. Returns nil if the tx ends up with no components.
@@ -903,8 +982,13 @@ func FilterTxPool(tx *walletrpc.CompactTx, poolTypes []walletrpc.PoolType) *wall
 	if slices.Contains(poolTypes, walletrpc.PoolType_IRONWOOD) {
 		r.IronwoodActions = tx.IronwoodActions
 	}
+	if slices.Contains(poolTypes, walletrpc.PoolType_PQ_TRANSPARENT) {
+		r.PqVin, r.PqVout = tx.PqVin, tx.PqVout
+	}
 	if len(r.Vin) > 0 ||
 		len(r.Vout) > 0 ||
+		len(r.PqVin) > 0 ||
+		len(r.PqVout) > 0 ||
 		len(r.Spends) > 0 ||
 		len(r.Outputs) > 0 ||
 		len(r.Actions) > 0 ||
@@ -944,12 +1028,21 @@ func filterBlockPool(vtx []*walletrpc.CompactTx, poolTypes []walletrpc.PoolType)
 // leaking one goroutine per cancelled stream.
 func GetBlockRange(ctx context.Context, cache *BlockCache, blockOut chan<- *walletrpc.CompactBlock, errOut chan<- error, span *walletrpc.BlockRange) {
 	span.PoolTypes = CanonicalPoolTypes(span.PoolTypes)
-	if slices.Contains(span.PoolTypes, walletrpc.PoolType_POOL_TYPE_INVALID) {
+	if err := ValidatePoolTypes(span.PoolTypes); err != nil {
 		select {
-		case errOut <- fmt.Errorf("GetBlockRange: invalid pool type requested"):
+		case errOut <- err:
 		case <-ctx.Done():
 		}
 		return
+	}
+	if slices.Contains(span.PoolTypes, walletrpc.PoolType_PQ_TRANSPARENT) {
+		if !PQCompactSupport() {
+			select {
+			case errOut <- status.Error(codes.Unimplemented, "GetBlockRange: post-quantum transparent pool is not supported by this server"):
+			case <-ctx.Done():
+			}
+			return
+		}
 	}
 	// Go over [start, end] inclusive
 	low := int(span.Start.Height)
