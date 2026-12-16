@@ -208,6 +208,7 @@ func NewBlockCache(dbPath string, chainName string, startHeight int, syncFromHei
 		}
 	}
 	// 4 bytes per lengths[] value (block length)
+	discarded := false
 	if syncFromHeight >= 0 {
 		if syncFromHeight < startHeight {
 			syncFromHeight = startHeight
@@ -215,6 +216,7 @@ func NewBlockCache(dbPath string, chainName string, startHeight int, syncFromHei
 		if (syncFromHeight-startHeight)*4 < len(lengths) {
 			// discard the entries at and beyond (newer than) the specified height
 			lengths = lengths[:(syncFromHeight-startHeight)*4]
+			discarded = true
 		}
 	}
 
@@ -253,6 +255,16 @@ func NewBlockCache(dbPath string, chainName string, startHeight int, syncFromHei
 		}
 		c.nextBlock++
 	}
+	// Remove the discarded blocks from disk, or new blocks are appended after them.
+	if discarded && c.nextBlock-c.firstBlock == nBlocks {
+		if err := c.lengthsFile.Truncate(int64(4 * nBlocks)); err != nil {
+			Log.Fatal("truncate lengths file failed: ", err)
+		}
+		if err := c.blocksFile.Truncate(c.starts[nBlocks]); err != nil {
+			Log.Fatal("truncate blocks file failed: ", err)
+		}
+		c.Sync()
+	}
 	if rewindTo >= 0 && c.nextBlock > rewindTo {
 		Log.Warning("rewinding the block cache from ", c.nextBlock, " to ", rewindTo)
 		c.Reorg(rewindTo)
@@ -261,7 +273,7 @@ func NewBlockCache(dbPath string, chainName string, startHeight int, syncFromHei
 	// projection, so a crash before this point retries the upgrade.
 	if !versionMatches {
 		c.Sync()
-		if err := os.WriteFile(versionPath, []byte(cacheFormatVersion+"\n"), 0644); err != nil {
+		if err := writeVersionFile(versionPath, []byte(cacheFormatVersion+"\n")); err != nil {
 			Log.Fatal("write ", versionPath, " failed: ", err)
 		}
 	}
@@ -284,6 +296,42 @@ func DbFileNames(dbPath string, chainName string) (string, string) {
 // block cache.
 func DbVersionFileName(dbPath string, chainName string) string {
 	return filepath.Join(dbPath, chainName, "version")
+}
+
+// writeVersionFile writes content to path via a temp file in the same
+// directory, syncs it, and renames it into place so a crash mid-write cannot
+// leave an empty version file behind.
+func writeVersionFile(path string, content []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".version-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // Add adds the given block to the cache at the given height, returning true
@@ -377,6 +425,17 @@ func (c *BlockCache) Reorg(height int) {
 	c.setLatestHash()
 }
 
+// recoverIfStillCorrupt clears the cache only if the failed height is still
+// present and unreadable after this goroutine obtains the write lock.
+func (c *BlockCache) recoverIfStillCorrupt(height int) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if height >= c.firstBlock && height < c.nextBlock && c.readBlock(height) == nil {
+		c.recoverFromCorruption()
+	}
+}
+
 // Get returns the compact block at the requested height if it's
 // in the cache, else nil.
 func (c *BlockCache) Get(height int) *walletrpc.CompactBlock {
@@ -388,12 +447,7 @@ func (c *BlockCache) Get(height int) *walletrpc.CompactBlock {
 	}
 	block := c.readBlock(height)
 	if block == nil {
-		go func() {
-			// We hold only the read lock, need the exclusive lock.
-			c.mutex.Lock()
-			c.recoverFromCorruption()
-			c.mutex.Unlock()
-		}()
+		go c.recoverIfStillCorrupt(height)
 		return nil
 	}
 	return block
@@ -412,8 +466,12 @@ func (c *BlockCache) GetLatestHeight() int {
 
 // Sync ensures that the db files are flushed to disk, can be called unnecessarily.
 func (c *BlockCache) Sync() {
-	c.lengthsFile.Sync()
-	c.blocksFile.Sync()
+	if err := c.lengthsFile.Sync(); err != nil {
+		Log.Fatal("sync ", c.lengthsName, " failed: ", err)
+	}
+	if err := c.blocksFile.Sync(); err != nil {
+		Log.Fatal("sync ", c.blocksName, " failed: ", err)
+	}
 }
 
 // Close is Currently used only for testing.

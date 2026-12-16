@@ -13,9 +13,9 @@ import (
 	"github.com/zcash/lightwalletd/walletrpc"
 )
 
-// This file implements the ZIP 248 version 7 extensible transaction format,
-// targeting upstream zcash/zips commit 7ce1d65b (including lock_time inside
-// the transparent bundle and mLockboxDeposits inside the coinbase bundle).
+// This file implements the ZIP 248 version 7 extensible transaction format
+// (including post-quantum transparent lists per ZIP 273, lock_time inside the
+// transparent bundle, and mLockboxDeposits inside the coinbase bundle).
 //
 // A v7 transaction begins with 16 bytes of common header fields (header,
 // nVersionGroupId, nConsensusBranchId, nExpiryHeight), followed by three maps
@@ -25,9 +25,11 @@ import (
 //   - The parser enforces ZIP 248's four Parsing Rules (strictly ascending
 //     bundleType per map, nonzero ValuePoolDelta values, one bundleVariant per
 //     bundleType across all three maps, and an effecting entry for every
-//     authorizing entry), exact payload consumption, conditional field
-//     presence (transparent lock_time and coinbase pollDigest), remaining-byte
-//     allocation bounds, and the < 2^16 shielded count limits.
+//     authorizing entry), coinbase mLockboxDeposits map encoding (strictly
+//     ascending lockboxId and nonzero deposit values), exact payload
+//     consumption, conditional field presence (transparent lock_time and
+//     coinbase pollDigest), remaining-byte allocation bounds, and the < 2^16
+//     shielded count limits.
 //   - Consensus value rules (such as MAX_MONEY, blockSubsidy sums,
 //     coinbaseData length limits, signalCode ordering, and registry ❌
 //     membership) are left to the validating full node so minor spec adjustments
@@ -415,7 +417,7 @@ func (tx *Transaction) parseV7Transparent(s *bytestring.String) error {
 }
 
 // parseV7PQLists decodes pq_in_effecting and pq_out following legacy outputs
-// in the draft PQ-amended v7 transparent bundle. Both counts are always
+// in the v7 transparent bundle. Both counts are always
 // encoded (each as a single zero byte when empty). Format and scheme values
 // are validated by consensus nodes rather than lightwalletd.
 func (tx *Transaction) parseV7PQLists(s *bytestring.String) error {
@@ -461,13 +463,22 @@ func (tx *Transaction) parseV7Coinbase(s *bytestring.String) error {
 	if err := rejectCountExceedingRemaining("nLockboxDeposits", lockboxCount, len(*s), minV7LockboxDepositBytes); err != nil {
 		return err
 	}
+	var prevLockboxID int
 	for i := 0; i < lockboxCount; i++ {
 		var lockboxID int
 		if !s.ReadCompactSize(&lockboxID) {
 			return errors.New("could not read lockboxId")
 		}
-		if !s.Skip(8) {
-			return errors.New("could not skip lockbox deposit value")
+		if i > 0 && lockboxID <= prevLockboxID {
+			return fmt.Errorf("mLockboxDeposits lockboxId %d is not in strictly increasing order", lockboxID)
+		}
+		prevLockboxID = lockboxID
+		var deposit uint64
+		if !s.ReadUint64(&deposit) {
+			return errors.New("could not read lockbox deposit value")
+		}
+		if deposit == 0 {
+			return fmt.Errorf("mLockboxDeposits has a zero value for lockboxId %d", lockboxID)
 		}
 	}
 

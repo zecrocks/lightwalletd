@@ -52,7 +52,7 @@ var (
 // in lockstep with the lightwallet-protocol subtree under
 // lightwallet-protocol/ - and only once the server actually serves everything
 // the named version specifies.
-const LightwalletProtocolVersion = "v0.7.0-pq.1"
+const LightwalletProtocolVersion = "v0.7.0"
 
 type Options struct {
 	GRPCBindAddr             string `json:"grpc_bind_address,omitempty"`
@@ -693,24 +693,6 @@ func blockIngestorParallel(c *BlockCache) {
 				continue
 			}
 			tipHeight = int(ci.Blocks)
-			if latest := c.GetLatestHeight(); latest >= c.GetFirstHeight() {
-				shorterChain := tipHeight < latest && latest > c.GetFirstHeight()
-				sameHeightReorg := false
-				if tipHeight == latest && ci.BestBlockHash != "" {
-					if bestHash, decErr := hash32.Decode(ci.BestBlockHash); decErr == nil {
-						sameHeightReorg = bestHash != hash32.Reverse(c.GetLatestHash())
-					}
-				}
-				if shorterChain || sameHeightReorg {
-					Log.Info("REORG: dropping block ", latest, " ", displayHash(c.GetLatestHash()))
-					c.Reorg(latest)
-					if ingestorTreeCache != nil {
-						ingestorTreeCache.Reorg(latest)
-					}
-					tipHeight = -1
-					continue
-				}
-			}
 		}
 
 		if next > tipHeight {
@@ -771,9 +753,6 @@ func blockIngestorParallel(c *BlockCache) {
 				}
 				Log.Info("REORG: dropping block ", height-1, " ", displayHash(c.GetLatestHash()))
 				c.Reorg(height - 1)
-				if ingestorTreeCache != nil {
-					ingestorTreeCache.Reorg(height - 1)
-				}
 				break
 			}
 			if err := c.Add(height, block); err != nil {

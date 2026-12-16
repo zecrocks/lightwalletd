@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -131,6 +132,7 @@ func resetGlobals() {
 	g_refreshing = false
 	g_generation = 0
 	SetPQSupport("", false)
+	lightdInfoCache = nil
 	SetPQCompactSupport(true)
 }
 
@@ -232,7 +234,7 @@ func TestGetLightdInfo(t *testing.T) {
 	if getLightdInfo.LightwalletProtocolVersion != LightwalletProtocolVersion {
 		t.Error("unexpected LightwalletProtocolVersion", getLightdInfo.LightwalletProtocolVersion)
 	}
-	if getLightdInfo.LightwalletProtocolVersion != "v0.7.0-pq.1" {
+	if getLightdInfo.LightwalletProtocolVersion != "v0.7.0" {
 		t.Error("unexpected LightwalletProtocolVersion value", getLightdInfo.LightwalletProtocolVersion)
 	}
 	if !getLightdInfo.PqCompactSupport {
@@ -289,7 +291,6 @@ func TestGetLightdInfoNU8Mainnet(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lightdInfoCache = nil
 			RawRequest = func(_ context.Context, method string, _ []json.RawMessage) (json.RawMessage, error) {
 				switch method {
 				case "getinfo":
@@ -316,6 +317,7 @@ func TestGetLightdInfoNU8Mainnet(t *testing.T) {
 				t.Fatalf("unexpected RPC method %q", method)
 				return nil, nil
 			}
+			lightdInfoCache = nil
 			info, err := GetLightdInfo()
 			if err != nil {
 				t.Fatalf("GetLightdInfo: %v", err)
@@ -384,6 +386,7 @@ func TestGetLightdInfoNamesRegtestByGenesis(t *testing.T) {
 		DarksideEnabled = tc.darkside
 		queries := 0
 		RawRequest = genesisStub(tc.chain, tc.genesis, &queries)
+		lightdInfoCache = nil
 		info, err := GetLightdInfo()
 		if err != nil {
 			t.Fatalf("%s: GetLightdInfo failed: %v", tc.name, err)
@@ -402,9 +405,9 @@ func TestGetLightdInfoFailsWithoutGenesis(t *testing.T) {
 	testT = t
 	defer resetGlobals()
 	Time.Now = time.Now
-	lightdInfoCache = nil
 	queries := 0
 	RawRequest = genesisStub("test", "", &queries)
+	lightdInfoCache = nil
 	if info, err := GetLightdInfo(); err == nil {
 		t.Fatalf("GetLightdInfo = %v, want the getblockhash error", info)
 	}
@@ -1120,8 +1123,18 @@ func TestGetBlockRangeReverse(t *testing.T) {
 }
 
 func TestGenerateCerts(t *testing.T) {
-	if GenerateCerts() == nil {
+	cert := GenerateCerts()
+	if cert == nil {
 		t.Fatal("GenerateCerts returned nil")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"localhost", "127.0.0.1", "::1"} {
+		if err := leaf.VerifyHostname(host); err != nil {
+			t.Errorf("generated certificate is invalid for %s: %v", host, err)
+		}
 	}
 }
 
