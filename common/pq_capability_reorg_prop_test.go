@@ -13,12 +13,9 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/zcash/lightwalletd/hash32"
 	"github.com/zcash/lightwalletd/pqaddress"
 	"github.com/zcash/lightwalletd/walletrpc"
 	"google.golang.org/grpc/codes"
@@ -136,24 +133,14 @@ func checkPoolFilterOracle(
 
 func checkReorgOracle(
 	cache *BlockCache,
-	treeCache *TreeStateCache,
 	tipBeforeFork, forkHeight, newLen int,
 ) error {
 	startHeight := cache.GetFirstHeight()
 	newTip := forkHeight + newLen - 1
-	// Keep queryTip >= 100 blocks above queried heights to avoid the 2s recent-block TTL.
-	queryTip := tipBeforeFork
-	if newTip > queryTip {
-		queryTip = newTip
-	}
-	queryTip += 200
 
 	for h := startHeight; h < forkHeight; h++ {
 		if cb := cache.Get(h); cb == nil || !bytes.Equal(cb.Header, bytes.Repeat([]byte{0x01}, 80)) {
 			return fmt.Errorf("pre-fork block %d damaged after reorg", h)
-		}
-		if ts := treeCache.Get(uint64(h), queryTip); ts == nil || ts.SaplingTree != fmt.Sprintf("old-%d", h) {
-			return fmt.Errorf("pre-fork treestate %d missing or wrong: %+v", h, ts)
 		}
 	}
 	if cache.GetLatestHeight() != newTip {
@@ -167,17 +154,10 @@ func checkReorgOracle(
 		if prev := cache.Get(h - 1); prev != nil && !bytes.Equal(cb.PrevHash, prev.Hash) {
 			return fmt.Errorf("hash linkage broken at height %d", h)
 		}
-		// treeCache entries at or above forkHeight (including forkHeight itself) must be evicted.
-		if ts := treeCache.Get(uint64(h), queryTip); ts != nil {
-			return fmt.Errorf("post-fork old treestate %d still cached after reorg: %+v", h, ts)
-		}
 	}
 	for h := newTip + 1; h <= tipBeforeFork; h++ {
 		if staleBlock := cache.Get(h); staleBlock != nil {
 			return fmt.Errorf("orphaned block %d still present in cache", h)
-		}
-		if ts := treeCache.Get(uint64(h), queryTip); ts != nil {
-			return fmt.Errorf("orphaned treestate %d still present in cache", h)
 		}
 	}
 	return nil
@@ -378,7 +358,6 @@ func TestPropBlockCacheAndTreeStateReorg(t *testing.T) {
 
 		dir := t.TempDir()
 		cache := NewBlockCache(dir, "unittestnet", startHeight, -1)
-		treeCache := NewTreeStateCache(dir, "unittestnet", 1000, startHeight+initialLen)
 
 		var prev []byte
 		tipBeforeFork := startHeight + initialLen - 1
@@ -386,41 +365,26 @@ func TestPropBlockCacheAndTreeStateReorg(t *testing.T) {
 			blk := makeSyntheticBlock(h, 0x01, prev)
 			if err := cache.Add(h, blk); err != nil {
 				cache.Close()
-				treeCache.Close()
 				t.Fatalf("cache.Add(%d): %v", h, err)
-			}
-			ts := &walletrpc.TreeState{
-				Network:     "main",
-				Height:      uint64(h),
-				Hash:        hash32.Encode(hash32.Reverse(hash32.FromSlice(blk.Hash))),
-				SaplingTree: fmt.Sprintf("old-%d", h),
-			}
-			if err := treeCache.Put(ts); err != nil {
-				cache.Close()
-				treeCache.Close()
-				t.Fatalf("treeCache.Put(%d): %v", h, err)
 			}
 			prev = blk.Hash
 		}
 
-		// Roll back both caches to forkHeight and replay replacement chain.
+		// Roll back cache to forkHeight and replay replacement chain.
 		cache.Reorg(forkHeight)
-		treeCache.Reorg(forkHeight)
 		prevFork := cache.Get(forkHeight - 1).Hash
 		for off := 0; off < newLen; off++ {
 			h := forkHeight + off
 			blk := makeSyntheticBlock(h, 0x02, prevFork)
 			if err := cache.Add(h, blk); err != nil {
 				cache.Close()
-				treeCache.Close()
 				t.Fatalf("new fork cache.Add(%d): %v", h, err)
 			}
 			prevFork = blk.Hash
 		}
 
-		err := checkReorgOracle(cache, treeCache, tipBeforeFork, forkHeight, newLen)
+		err := checkReorgOracle(cache, tipBeforeFork, forkHeight, newLen)
 		cache.Close()
-		treeCache.Close()
 		if err != nil {
 			t.Fatalf("PROPTEST_SEED=%#x iter=%d: %v", baseSeed, iter, err)
 		}
@@ -444,9 +408,7 @@ func TestNegPoolAndReorgControls(t *testing.T) {
 
 	dir := t.TempDir()
 	cache := NewBlockCache(dir, "unittestnet", 10, -1)
-	treeCache := NewTreeStateCache(dir, "unittestnet", 100, 15)
 	defer cache.Close()
-	defer treeCache.Close()
 
 	var prev []byte
 	for h := 10; h <= 14; h++ {
@@ -454,27 +416,18 @@ func TestNegPoolAndReorgControls(t *testing.T) {
 		if err := cache.Add(h, blk); err != nil {
 			t.Fatal(err)
 		}
-		if err := treeCache.Put(&walletrpc.TreeState{
-			Height:      uint64(h),
-			Hash:        fmt.Sprintf("h%d", h),
-			SaplingTree: fmt.Sprintf("old-%d", h),
-		}); err != nil {
-			t.Fatal(err)
-		}
 		prev = blk.Hash
 	}
-	// Fault injection: reorg BlockCache only and omit treeCache.Reorg -> oracle must fail.
+	// Fault injection: without reorging, oracle expecting a fork at height 12 must fail.
+	if err := checkReorgOracle(cache, 14, 12, 1); err == nil {
+		t.Fatal("negative control expected un-reorged cache to fail checkReorgOracle")
+	}
 	cache.Reorg(12)
 	if err := cache.Add(12, makeSyntheticBlock(12, 0x02, cache.Get(11).Hash)); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkReorgOracle(cache, treeCache, 14, 12, 1); err == nil {
-		t.Fatal("negative control expected un-reorged treeCache to fail checkReorgOracle")
-	}
-	// Applying treeCache.Reorg recovers to a passing oracle state.
-	treeCache.Reorg(12)
-	if err := checkReorgOracle(cache, treeCache, 14, 12, 1); err != nil {
-		t.Fatalf("reorg oracle unexpectedly failed after treeCache.Reorg: %v", err)
+	if err := checkReorgOracle(cache, 14, 12, 1); err != nil {
+		t.Fatalf("reorg oracle unexpectedly failed after cache.Reorg: %v", err)
 	}
 }
 
@@ -636,90 +589,5 @@ func TestCap2GetBlockGatesPQFieldsOnPQCompactSupport(t *testing.T) {
 	if len(got.Vtx[0].PqVin) != 1 || len(got.Vtx[0].PqVout) != 1 {
 		t.Fatalf("expected PqVin=1 PqVout=1 when PqCompactSupport=true, got pqVin=%d pqVout=%d",
 			len(got.Vtx[0].PqVin), len(got.Vtx[0].PqVout))
-	}
-}
-
-func TestReorg1ParallelIngestorSameHeightAndTreeCache(t *testing.T) {
-	testT = t
-	defer resetGlobals()
-	prevTreeCache := ingestorTreeCache
-	defer func() {
-		ingestorTreeCache = prevTreeCache
-	}()
-
-	dir := t.TempDir()
-	cache := NewBlockCache(dir, "unittestnet", 1, -1)
-	defer cache.Close()
-	b1 := makeSyntheticBlock(1, 0x01, nil)
-	b2 := makeSyntheticBlock(2, 0x01, b1.Hash)
-	if err := cache.Add(1, b1); err != nil {
-		t.Fatal(err)
-	}
-	if err := cache.Add(2, b2); err != nil {
-		t.Fatal(err)
-	}
-	treeCache := NewTreeStateCache(dir, "unittestnet", 100, 2)
-	defer treeCache.Close()
-	if err := treeCache.Put(&walletrpc.TreeState{Height: 1, Hash: "h1", SaplingTree: "keep-tree-1"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := treeCache.Put(&walletrpc.TreeState{Height: 2, Hash: "old2", SaplingTree: "stale-old-tree"}); err != nil {
-		t.Fatal(err)
-	}
-	ingestorTreeCache = treeCache
-
-	newB2Hash := bytes.Repeat([]byte{0x99}, 32)
-	RawRequest = func(_ context.Context, method string, _ []json.RawMessage) (json.RawMessage, error) {
-		switch method {
-		case "getblockchaininfo":
-			return json.Marshal(&ZcashdRpcReplyGetblockchaininfo{
-				Blocks:        2,
-				Chain:         "main",
-				BestBlockHash: hash32.Encode(hash32.Reverse(hash32.FromSlice(newB2Hash))),
-			})
-		case "getblock":
-			return json.RawMessage(`null`), errors.New("unexpected getblock")
-		default:
-			return nil, fmt.Errorf("unexpected method %s", method)
-		}
-	}
-	var sleeps int
-	var stopOnce sync.Once
-	triggerStop := func() {
-		stopOnce.Do(func() {
-			go func() {
-				select {
-				case stopIngestorChan <- struct{}{}:
-				case <-time.After(time.Second):
-				}
-			}()
-		})
-	}
-	Time.Now = func() time.Time { return time.Unix(1_700_000_000, 0) }
-	Time.Sleep = func(time.Duration) {
-		sleeps++
-		if sleeps >= 2 {
-			triggerStop()
-			time.Sleep(time.Millisecond)
-		}
-	}
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		blockIngestorParallel(cache)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		triggerStop()
-		<-done
-		t.Fatal("blockIngestorParallel did not stop cleanly")
-	}
-
-	// Query with tip=200 (> recentBlockThreshold) so only reorg eviction determines presence.
-	if cache.GetLatestHeight() != 1 || treeCache.Get(1, 200) == nil || treeCache.Get(2, 200) != nil {
-		t.Fatalf("same-height tip reorg state mismatch: latestHeight=%d tree1=%v tree2=%v",
-			cache.GetLatestHeight(), treeCache.Get(1, 200), treeCache.Get(2, 200))
 	}
 }

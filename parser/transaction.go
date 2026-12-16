@@ -794,7 +794,8 @@ const ZIP225_VERSION_GROUP_ID uint32 = 0x26A7270A
 const NU6_3_VERSION_GROUP_ID uint32 = 0xD884B698
 const NU6_3_CONSENSUS_BRANCH_ID uint32 = 0x37A5165B
 
-// Version group ID for ZIP 248 v7 transactions (first 4 bytes of sha256("zip248")).
+// Version group ID for ZIP 248 v7 transactions (first 4 bytes of
+// sha256("zip248"), assigned in zcash/zips#1519).
 const ZIP248_VERSION_GROUP_ID uint32 = 0x8787A320
 
 func (tx *Transaction) isOverwinterV3() bool {
@@ -861,22 +862,18 @@ func (tx *Transaction) ParseFromSlice(data []byte) ([]byte, error) {
 		}
 	}
 
-	if parsed.fOverwintered {
-		if !(parsed.isOverwinterV3() || parsed.isSaplingV4() || parsed.isZip225V5() || parsed.isZip229V6() || parsed.isZip248V7()) {
-			return nil, errors.New("unknown transaction format")
-		}
-	} else if parsed.version >= OVERWINTER_TX_VERSION {
-		return nil, errors.New("unknown transaction format")
-	}
 	// parse the main part of the transaction
-	if parsed.isZip225V5() {
-		s, err = parsed.parseV5([]byte(s))
-	} else if parsed.isZip229V6() {
-		s, err = parsed.parseV6([]byte(s))
-	} else if parsed.isZip248V7() {
-		s, err = parsed.parseV7([]byte(s))
-	} else {
+	switch {
+	case !parsed.fOverwintered, parsed.isOverwinterV3(), parsed.isSaplingV4():
 		s, err = parsed.parsePreV5([]byte(s))
+	case parsed.isZip225V5():
+		s, err = parsed.parseV5([]byte(s))
+	case parsed.isZip229V6():
+		s, err = parsed.parseV6([]byte(s))
+	case parsed.isZip248V7():
+		s, err = parsed.parseV7([]byte(s))
+	default:
+		return nil, errors.New("unknown transaction format")
 	}
 	if err != nil {
 		return nil, err

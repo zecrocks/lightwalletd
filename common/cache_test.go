@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zcash/lightwalletd/hash32"
@@ -238,12 +239,11 @@ func pqCoinbaseBlock(height uint32, pqOutputs int) []byte {
 	return append(append(header, 0x01), tx...)
 }
 
-// indexer-testing-20: the cache is transparent, so Get(h) must equal the
-// running build's projection of the node's block h. A cache that an older
-// build wrote holds compact blocks without PqVout (the build of
-// zcash/lightwalletd#648 used the same file layout and no PQ fields); the
-// current build must derive the PQ outputs again or refetch, never serve
-// the stale entry.
+// The cache is transparent, so Get(h) must equal the running build's
+// projection of the node's block h. A cache that an older build wrote holds
+// compact blocks without PqVout (the build of zcash/lightwalletd#648 used the
+// same file layout and no PQ fields); the current build must derive the PQ
+// outputs again or refetch, never serve the stale entry.
 func TestCacheDoesNotServeAnOlderProjection(t *testing.T) {
 	defer resetGlobals()
 	const chain = "regtest"
@@ -474,6 +474,16 @@ func TestLegacyCacheKeepsBlocksBelowNU8(t *testing.T) {
 			defer re.Close()
 			if tc.wantNext != 0 && re.GetNextHeight() != tc.wantNext {
 				t.Fatalf("after restart next height %d, want %d", re.GetNextHeight(), tc.wantNext)
+			}
+			// Atomic version write must not leave stray temp files in the cache directory.
+			entries, err := os.ReadDir(filepath.Join(dir, tc.chain))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".version-") {
+					t.Fatalf("stray temp version file left behind: %s", e.Name())
+				}
 			}
 		})
 	}

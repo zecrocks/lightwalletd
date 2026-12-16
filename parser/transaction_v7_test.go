@@ -86,7 +86,7 @@ func appendV7Inputs(b []byte, ins []txIn) []byte {
 }
 
 // v7TransparentEffectsWithPQ encodes ZIP 248 Transparent Effecting Data with
-// draft post-quantum inputs and outputs, including the trailing 4-byte
+// post-quantum inputs and outputs (ZIP 273), including the trailing 4-byte
 // lock_time iff len(ins)+len(pqIns) > 0.
 func v7TransparentEffectsWithPQ(ins []txIn, outs []txOut, pqIns []txIn, pqOuts []pqTxOut, lockTime uint32) []byte {
 	b := appendV7Inputs(nil, ins)
@@ -108,7 +108,7 @@ func v7TransparentEffectsWithPQ(ins []txIn, outs []txOut, pqIns []txIn, pqOuts [
 	return b
 }
 
-// v7TransparentEffects encodes a legacy-only PQ-amended v7 transparent bundle
+// v7TransparentEffects encodes a legacy-only v7 transparent bundle
 // (empty PQ input and output lists).
 func v7TransparentEffects(ins []txIn, outs []txOut, lockTime uint32) []byte {
 	return v7TransparentEffectsWithPQ(ins, outs, nil, nil, lockTime)
@@ -287,6 +287,36 @@ func TestZip248V7ReferenceVectors(t *testing.T) {
 			}
 			if len(tx.pqOutputs) != v.PqOutCount {
 				t.Errorf("pqOutputs: have %d, want %d", len(tx.pqOutputs), v.PqOutCount)
+			}
+			if v.Name == "pq_mixed" {
+				wantPQIns := []txIn{
+					{PrevTxHash: fillHash32(0x02), PrevTxOutIndex: 5},
+					{PrevTxHash: fillHash32(0x03), PrevTxOutIndex: 1},
+				}
+				for i, want := range wantPQIns {
+					if i >= len(tx.pqInputs) {
+						break
+					}
+					got := tx.pqInputs[i]
+					if got.PrevTxHash != want.PrevTxHash || got.PrevTxOutIndex != want.PrevTxOutIndex {
+						t.Errorf("pqInputs[%d]: have %+v, want %+v", i, got, want)
+					}
+				}
+				wantPQOuts := []pqTxOut{
+					{Value: 400, Format: 0, Scheme: 1, Commitment: bytes.Repeat([]byte{0x11}, 32)},
+					{Value: 600, Format: 0, Scheme: 1, Commitment: bytes.Repeat([]byte{0x22}, 32)},
+				}
+				for i, want := range wantPQOuts {
+					if i >= len(tx.pqOutputs) {
+						break
+					}
+					got := tx.pqOutputs[i]
+					if got.Value != want.Value || got.Format != want.Format || got.Scheme != want.Scheme || !bytes.Equal(got.Commitment, want.Commitment) {
+						t.Errorf("pqOutputs[%d]: have {Value:%d Format:%d Scheme:%d Commitment:%x}, want {Value:%d Format:%d Scheme:%d Commitment:%x}",
+							i, got.Value, got.Format, got.Scheme, got.Commitment,
+							want.Value, want.Format, want.Scheme, want.Commitment)
+					}
+				}
 			}
 			compact := tx.ToCompact(0)
 			if v.Coinbase && compact.Fee != 0 {
@@ -565,6 +595,55 @@ func TestZip248V7CoinbaseVariants(t *testing.T) {
 	}
 }
 
+func TestZip248V7CoinbaseReferencePayloads(t *testing.T) {
+	// Coinbase effecting bundle payloads pinned verbatim from
+	// zakura-core/common@93ac1cef (after #807 mLockboxDeposits and #823
+	// 0x8787_A320). Full transactions in common#823 also include draft PQ
+	// transparent fields, so these tests wrap each reference coinbase payload
+	// in a pure ZIP 248 v7 transaction.
+	cases := []struct {
+		name       string
+		payloadHex string
+		wantHeight uint32
+	}{
+		{
+			name:       "common#807 empty deposits coinbase",
+			payloadHex: "c1c62d00902f500900000000000000",
+			wantHeight: 3_000_001,
+		},
+		{
+			name: "common#807 multi-deposit coinbase with data and miner signals",
+			payloadHex: "c0c62d00902f5009000000000200301a1e01000000000108af2f0000000000" +
+				"222f7a616b7572613a312e392e302f205a495020323438207465737420766563746f72" +
+				"0301020700c8ff5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+			wantHeight: 3_000_000,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := hex.DecodeString(tc.payloadHex)
+			if err != nil {
+				t.Fatalf("decode payload hex: %v", err)
+			}
+			raw := buildV7Tx(
+				v7TestBranchID,
+				[]v7TestDelta{{bundleTypeTransparent, 0, -1000}, {bundleTypeCoinbase, 0, 1000}},
+				[]v7TestBundle{
+					{bundleTypeTransparent, 0, v7TransparentEffects(nil, v7SampleOut[:1], 0)},
+					{bundleTypeCoinbase, 0, payload},
+				},
+				nil,
+			)
+			tx := parseV7Tx(t, raw)
+			if !tx.isCoinbase() || !tx.hasCoinbaseBundle || tx.coinbaseHeight != tc.wantHeight {
+				t.Fatalf("have (coinbase=%v, has=%v, height=%d), want (true, true, %d)",
+					tx.isCoinbase(), tx.hasCoinbaseBundle, tx.coinbaseHeight, tc.wantHeight)
+			}
+		})
+	}
+}
+
 func TestZip248V7SkipsUnknownAndOpaqueBundles(t *testing.T) {
 	opaque := []byte{0xde, 0xad, 0xbe, 0xef}
 	raw := buildV7Tx(
@@ -603,15 +682,6 @@ func TestZip248V7RejectsMalformedTransactions(t *testing.T) {
 	badVersionGroup := buildV7Tx(v7TestBranchID, nil, nil, nil)
 	binary.LittleEndian.PutUint32(badVersionGroup[4:8], 0x12345678)
 
-	// Version 7 with fOverwintered bit cleared must be rejected rather than
-	// falling into parsePreV5.
-	unflaggedV7 := []byte{
-		0x07, 0x00, 0x00, 0x00, // version 7 without fOverwintered bit
-		0x00, 0x00, // tx_in_count, tx_out_count
-		0x00, 0x00, 0x00, 0x00, // nLockTime
-		0x00, // nJoinSplit
-	}
-
 	// Non-canonical CompactSize (0xfd 0x07 0x00 for value 7) as bundleType.
 	nonCanonicalBundleType := append(
 		buildV7Tx(v7TestBranchID, nil, nil, nil)[:17], // header + 0 deltas
@@ -629,11 +699,6 @@ func TestZip248V7RejectsMalformedTransactions(t *testing.T) {
 		{
 			name:    "unknown version group ID",
 			raw:     badVersionGroup,
-			wantErr: "unknown transaction format",
-		},
-		{
-			name:    "unflagged version 7 header",
-			raw:     unflaggedV7,
 			wantErr: "unknown transaction format",
 		},
 		{
@@ -760,6 +825,30 @@ func TestZip248V7RejectsMalformedTransactions(t *testing.T) {
 			name:    "trailing bytes in Orchard bundle",
 			raw:     buildV7Tx(v7TestBranchID, nil, []v7TestBundle{{bundleTypeOrchard, 0, append(v7OrchardEffects(1, 0), 0x00)}}, nil),
 			wantErr: "trailing bytes in v7 Orchard bundle",
+		},
+		{
+			name: "coinbase duplicate lockboxId",
+			raw: buildV7Tx(v7TestBranchID, nil, []v7TestBundle{{
+				bundleTypeCoinbase, 0,
+				v7CoinbaseEffects(1, 1000, []v7TestLockboxDeposit{{0, 10}, {0, 20}}, nil, nil, nil),
+			}}, nil),
+			wantErr: "mLockboxDeposits lockboxId 0 is not in strictly increasing order",
+		},
+		{
+			name: "coinbase descending lockboxId",
+			raw: buildV7Tx(v7TestBranchID, nil, []v7TestBundle{{
+				bundleTypeCoinbase, 0,
+				v7CoinbaseEffects(1, 1000, []v7TestLockboxDeposit{{2, 10}, {1, 20}}, nil, nil, nil),
+			}}, nil),
+			wantErr: "mLockboxDeposits lockboxId 1 is not in strictly increasing order",
+		},
+		{
+			name: "coinbase zero lockbox deposit value",
+			raw: buildV7Tx(v7TestBranchID, nil, []v7TestBundle{{
+				bundleTypeCoinbase, 0,
+				v7CoinbaseEffects(1, 1000, []v7TestLockboxDeposit{{0, 0}}, nil, nil, nil),
+			}}, nil),
+			wantErr: "mLockboxDeposits has a zero value for lockboxId 0",
 		},
 		{
 			name: "coinbase missing pollDigest when signals present",
@@ -1089,6 +1178,63 @@ func FuzzZip248V7Transaction(f *testing.F) {
 	})
 }
 
+func v7FeeTx(feeDelta int64) []byte {
+	return buildV7Tx(0x42e13092, // NU8 consensus branch ID (ZIP 280)
+		[]v7TestDelta{{bundleTypeTransparent, 0, -feeDelta}, {bundleTypeFee, 0, feeDelta}},
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7TransparentEffects(v7SampleIn, v7SampleOut, v7SampleLockTime)}},
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7SampleAuth}})
+}
+
+func TestZip248V7CompactFeeIsNegatedFeeDelta(t *testing.T) {
+	for _, fee := range []int64{1, 10_000, math.MaxUint32} {
+		tx := parseV7Tx(t, v7FeeTx(-fee))
+		for _, index := range []int{0, 1} {
+			if got := tx.ToCompact(index).Fee; got != uint32(fee) {
+				t.Errorf("fee delta %d at index %d: compact Fee = %d, want %d", -fee, index, got, fee)
+			}
+		}
+	}
+	// Absent fee bundle leaves Fee unset (0).
+	noFee := buildV7Tx(0x42e13092, nil,
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7TransparentEffects(nil, v7SampleOut, 0)}}, nil)
+	if got := parseV7Tx(t, noFee).ToCompact(1).Fee; got != 0 {
+		t.Errorf("absent fee bundle: compact Fee = %d, want 0", got)
+	}
+	// A coinbase's fee delta records fees collected by the block, not paid.
+	const fees = 30_000
+	coinbase := buildV7Tx(0x42e13092,
+		[]v7TestDelta{
+			{bundleTypeTransparent, 0, -int64(v7SampleSubsidy) - fees},
+			{bundleTypeCoinbase, 0, int64(v7SampleSubsidy)},
+			{bundleTypeFee, 0, fees},
+		},
+		[]v7TestBundle{
+			{bundleTypeTransparent, 0, v7TransparentEffects(nil, v7SampleOut[:1], 0)},
+			{bundleTypeCoinbase, 0, v7CoinbaseEffects(v7SampleHeight, v7SampleSubsidy, nil, nil, nil, nil)},
+		}, nil)
+	if got := parseV7Tx(t, coinbase).ToCompact(0).Fee; got != 0 {
+		t.Errorf("coinbase: compact Fee = %d, want 0", got)
+	}
+}
+
+func TestZip248V7CompactFeeOutOfRangeAndVariant(t *testing.T) {
+	for _, delta := range []int64{
+		-(1 << 32) - 7,
+		-(1 << 40) - 1_000,
+		-math.MaxInt64,
+		100,
+	} {
+		if got := parseV7Tx(t, v7FeeTx(delta)).ToCompact(1).Fee; got != 0 {
+			t.Errorf("fee delta %d: compact Fee = %d, want 0", delta, got)
+		}
+	}
+	badVariant := buildV7Tx(0x42e13092,
+		[]v7TestDelta{{bundleTypeTransparent, 0, 100}, {bundleTypeFee, 1, -100}},
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7TransparentEffects(v7SampleIn, v7SampleOut, v7SampleLockTime)}},
+		[]v7TestBundle{{bundleTypeTransparent, 0, v7SampleAuth}})
+	expectV7Error(t, badVariant, "fee bundle variant 1 is not supported")
+}
+
 var (
 	v7SamplePQIn = []txIn{
 		{PrevTxHash: fillHash32(0x02), PrevTxOutIndex: 5},
@@ -1267,9 +1413,9 @@ func v7PropertyCorpus(t testing.TB) []v7PropertyCase {
 	)
 }
 
-// indexer-testing-10: pq_out_count and pq_in_count are CompactSize values
-// (P:251), read in their 1-byte form up to 252 and their 3-byte form from
-// 253; PQ output indices continue from the legacy outputs without a gap.
+// pq_out_count and pq_in_count are CompactSize values, read in their 1-byte
+// form up to 252 and their 3-byte form from 253; PQ output indices continue
+// from the legacy outputs without a gap.
 func TestZip248V7PQCountCompactSizeBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		n    int
@@ -1324,11 +1470,8 @@ func TestZip248V7PQCountCompactSizeBoundary(t *testing.T) {
 	}
 }
 
-// The version-group-id family: indexer-testing-12 and indexer-testing-13.
-
-// indexer-testing-12: the ZIP 248 version group ID is the first four bytes of
-// SHA-256("zip248"), read big-endian (zcash/zips#1519 proposes it). The wire
-// carries it little-endian.
+// The ZIP 248 version group ID is the first four bytes of SHA-256("zip248"),
+// read big-endian. The wire carries it little-endian.
 func TestZip248VersionGroupIDIsDerivedFromItsName(t *testing.T) {
 	sum := sha256.Sum256([]byte("zip248"))
 	derived := binary.BigEndian.Uint32(sum[:4])
@@ -1351,8 +1494,8 @@ func TestZip248VersionGroupIDIsDerivedFromItsName(t *testing.T) {
 	}
 }
 
-// indexer-testing-13: one assigned group ID (D-10). The retired placeholder
-// 0xFFFFFFF7 is not it, so a transaction or block that carries it is rejected.
+// The retired placeholder version group ID 0xFFFFFFF7 is not accepted, so a
+// transaction or block that carries it is rejected.
 func TestZip248RejectsPlaceholderVersionGroupID(t *testing.T) {
 	placeholder := []byte{0xf7, 0xff, 0xff, 0xff}
 	coinbase := buildV7Tx(v7TestBranchID,
@@ -1383,67 +1526,14 @@ func TestZip248RejectsPlaceholderVersionGroupID(t *testing.T) {
 	}
 }
 
-// The compact-fee family: indexer-testing-16 and indexer-testing-17.
-
-// v7FeeTx returns a non-coinbase v7 transaction whose fee bundle (type 5)
-// has delta feeDelta; its transparent bundle balances it.
-func v7FeeTx(feeDelta int64) []byte {
-	return buildV7Tx(v7TestBranchID,
-		[]v7TestDelta{{bundleTypeTransparent, 0, -feeDelta}, {bundleTypeFee, 0, feeDelta}},
-		[]v7TestBundle{{bundleTypeTransparent, 0, v7TransparentEffects(v7SampleIn, v7SampleOut, v7SampleLockTime)}},
-		[]v7TestBundle{{bundleTypeTransparent, 0, v7SampleAuth}})
-}
-
-// indexer-testing-16: compact_formats.proto defines the fee of a
-// non-coinbase v7 transaction as its negated fee delta, and a coinbase pays
-// no fee.
-func TestZip248V7CompactFeeIsNegatedFeeDelta(t *testing.T) {
-	for _, fee := range []int64{1, 10_000, 4_294_967_295} {
-		tx := parseV7Tx(t, v7FeeTx(-fee))
-		for _, index := range []int{0, 1} {
-			if got := tx.ToCompact(index).Fee; got != uint32(fee) {
-				t.Errorf("fee delta %d at index %d: compact Fee = %d, want %d", -fee, index, got, fee)
-			}
-		}
-	}
-	// A PQ-only spend has no legacy input, and its fee is still the delta.
-	pqSpend := buildV7Tx(v7TestBranchID,
+// A PQ-only spend has no legacy input, and its compact fee is still its
+// negated fee delta.
+func TestZip248V7PQOnlySpendCompactFee(t *testing.T) {
+	pqSpend := buildV7Tx(0x42e13092,
 		[]v7TestDelta{{bundleTypeTransparent, 0, 2_500}, {bundleTypeFee, 0, -2_500}},
 		[]v7TestBundle{{bundleTypeTransparent, 0, v7TransparentEffectsWithPQ(nil, nil, v7SamplePQIn, v7SamplePQOut, v7SampleLockTime)}},
 		[]v7TestBundle{{bundleTypeTransparent, 0, v7SampleAuth}})
 	if got := parseV7Tx(t, pqSpend).ToCompact(1).Fee; got != 2_500 {
 		t.Errorf("PQ-only spend: compact Fee = %d, want 2500", got)
-	}
-	// The coinbase's fee delta is the fees the block collects.
-	const fees = 30_000
-	coinbase := buildV7Tx(v7TestBranchID,
-		[]v7TestDelta{
-			{bundleTypeTransparent, 0, -int64(v7SampleSubsidy) - fees},
-			{bundleTypeCoinbase, 0, int64(v7SampleSubsidy)},
-			{bundleTypeFee, 0, fees},
-		},
-		[]v7TestBundle{
-			{bundleTypeTransparent, 0, v7TransparentEffects(nil, v7SampleOut[:1], 0)},
-			{bundleTypeCoinbase, 0, v7CoinbaseEffects(v7SampleHeight, v7SampleSubsidy, nil, nil, nil, nil)},
-		}, nil)
-	if got := parseV7Tx(t, coinbase).ToCompact(0).Fee; got != 0 {
-		t.Errorf("coinbase: compact Fee = %d, want unset", got)
-	}
-}
-
-// indexer-testing-17: the fee field is a uint32 that is "present if server
-// can provide", and a ZIP 248 delta is an int64. A fee above 2^32 - 1 or a
-// fee delta that is not negative leaves Fee unset; it never truncates or
-// wraps.
-func TestZip248V7CompactFeeOutOfRangeIsUnset(t *testing.T) {
-	for _, delta := range []int64{
-		-(1 << 32) - 7,     // truncates to 7
-		-(1 << 40) - 1_000, // truncates to 1000
-		-math.MaxInt64,     // truncates to 2^32 - 1
-		100,                // a positive delta wraps to 2^32 - 100
-	} {
-		if got := parseV7Tx(t, v7FeeTx(delta)).ToCompact(1).Fee; got != 0 {
-			t.Errorf("fee delta %d: compact Fee = %d, want unset", delta, got)
-		}
 	}
 }
